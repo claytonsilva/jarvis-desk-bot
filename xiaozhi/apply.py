@@ -6,15 +6,18 @@ Idempotent; every file it edits is backed up once as <file>.before-jarvis-desk-b
 
 1. Installs the Hermes LLM provider (core/providers/llm/hermes/hermes.py), which
    speaks short progress updates while Hermes works and drops CJK text.
-2. Lets the TTS splitter end a sentence at an English full stop followed by
-   whitespace, so "Let me check." is spoken immediately (upstream only splits on
-   ? ! ; : and CJK punctuation, so English text waits for the whole answer).
+2. Adds "." to the TTS splitter's punctuation sets so "Let me check." is spoken
+   immediately (upstream splits on ? ! ; : and CJK punctuation but not the English
+   full stop, so English text waits for the whole answer); "3.5" is left intact.
 3. Optional: if core/handle/turnFeedback.py has on_spoken_sentence (a custom
    thinking-face module), keeps the thinking face up during progress lines.
-4. Switches the configured LLM entry in data/.config.yaml to `type: hermes`.
+4. Points selected_module.LLM at the Hermes entry in data/.config.yaml and flips
+   that entry to `type: hermes`.
 5. Installs the wake and end chimes (sounds/): a rising "ba-ding" when the wake word
-   is heard and a falling "tung" before an end phrase ("bye bye") puts the robot to
+   is heard and a falling "tung" before the end_prompt goodbye puts the robot to
    sleep. Each hook is skipped if that xiaozhi build lacks the matching handler.
+
+Targets xiaozhi-esp32-server v0.9.9 (the v0.9.9 splitter/handlers; see anchors below).
 """
 
 import argparse
@@ -42,28 +45,60 @@ def install_provider(root: Path) -> None:
 def patch_full_stop(root: Path) -> None:
     path = root / "core/providers/tts/base.py"
     text = path.read_text(encoding="utf-8")
-    if "English sentences end in" in text:  # also matches an earlier hand-applied copy
+    if "jarvis-desk-bot" in text:
         print("tts/base.py: already patched")
         return
-    anchor = (
-        "        if last_punct_pos != -1:\n"
-        "            segment_text_raw = current_text[: last_punct_pos + 1]"
+
+    # v0.9.9 splitter: `.` is in neither self.punctuations nor
+    # self.first_sentence_punctuations, so English sentences are never cut.
+    # Add it to both tuples, and teach _is_numeric_separator that a `.` between
+    # digits ("3.5") is not a sentence end.
+    punct_anchor = '            "：",\n        )\n        self.first_sentence_punctuations = ('
+    first_anchor = '            "：",\n        )\n        self.processed_chars = 0'
+    numeric_set = '    _NUMERIC_COLONS = frozenset("：")\n'
+    numeric_check = (
+        "        if ch not in cls._NUMERIC_COMMAS and ch not in cls._NUMERIC_COLONS:\n"
+        "            return False"
     )
-    if text.count(anchor) != 1:
-        raise SystemExit("tts/base.py: splitter anchor not found; xiaozhi version not supported")
-    block = (
-        "        # jarvis-desk-bot: English sentences end in \".\", which is not in the sets above.\n"
-        "        # Split on a full stop followed by whitespace (not \"3.5\").\n"
-        "        for match in re.finditer(r\"\\.(?=\\s)\", current_text):\n"
-        "            if match.start() > last_punct_pos:\n"
-        "                last_punct_pos = match.start()\n\n"
-    )
+    for anchor, label in (
+        (punct_anchor, "self.punctuations"),
+        (first_anchor, "self.first_sentence_punctuations"),
+        (numeric_set, "_NUMERIC_* sets"),
+        (numeric_check, "_is_numeric_separator"),
+    ):
+        if text.count(anchor) != 1:
+            raise SystemExit(
+                f"tts/base.py: anchor for {label} not found; xiaozhi version not supported"
+            )
+
     backup(path)
-    text = text.replace(anchor, block + anchor)
-    if not any(line.strip() == "import re" for line in text.splitlines()):
-        text = "import re\n" + text
+    text = text.replace(
+        punct_anchor,
+        '            "：",\n'
+        '            ".",  # jarvis-desk-bot: cut English sentences at the full stop\n'
+        '        )\n        self.first_sentence_punctuations = (',
+    )
+    text = text.replace(
+        first_anchor,
+        '            "：",\n'
+        '            ".",  # jarvis-desk-bot: cut English sentences at the full stop\n'
+        '        )\n        self.processed_chars = 0',
+    )
+    text = text.replace(
+        numeric_set,
+        numeric_set + '    _NUMERIC_DOTS = frozenset(".")  # jarvis-desk-bot: "3.5" is not a sentence end\n',
+    )
+    text = text.replace(
+        numeric_check,
+        "        if (\n"
+        "            ch not in cls._NUMERIC_COMMAS\n"
+        "            and ch not in cls._NUMERIC_COLONS\n"
+        "            and ch not in cls._NUMERIC_DOTS\n"
+        "        ):\n"
+        "            return False",
+    )
     path.write_text(text, encoding="utf-8")
-    print("tts/base.py: patched")
+    print("tts/base.py: patched (added \".\" to the splitter)")
 
 
 def patch_thinking_face(root: Path) -> None:
@@ -97,25 +132,32 @@ def install_chimes(root: Path) -> None:
         shutil.copy2(sounds / name, root / "core/providers/tts" / name)
     print("chimes: installed core/handle/chimes.py and two WAVs in core/providers/tts")
 
-    path = root / "core/handle/receiveAudioHandle.py"
+    # v0.9.9: the goodbye is spoken via end_prompt. send_stt_message detects
+    # `text == end_prompt.prompt` just before the farewell plays — the spot for the chime.
+    path = root / "core/handle/sendAudioHandle.py"
     text = path.read_text(encoding="utf-8")
     anchor = (
-        "    if is_end_session(actual_text):\n"
-        "        await handleAbortMessage(conn)\n"
-        "        await stop_thinking(conn)\n"
+        "    end_prompt_str = conn.config.get(\"end_prompt\", {}).get(\"prompt\")\n"
+        "    if end_prompt_str and end_prompt_str == text:\n"
+        "        await send_tts_message(conn, \"start\")\n"
+        "        return\n"
     )
     if "play_chime(conn, \"end\")" in text:
-        print("receiveAudioHandle.py: end chime already patched")
+        print("sendAudioHandle.py: end chime already patched")
     elif text.count(anchor) != 1:
-        print("receiveAudioHandle.py: no local end-phrase handler (end chime skipped)")
+        print("sendAudioHandle.py: end-prompt handler not found (end chime skipped)")
     else:
         backup(path)
-        path.write_text(text.replace(anchor, anchor + (
+        path.write_text(text.replace(anchor, (
+            "    end_prompt_str = conn.config.get(\"end_prompt\", {}).get(\"prompt\")\n"
+            "    if end_prompt_str and end_prompt_str == text:\n"
             "        # jarvis-desk-bot: falling \"tung\" before sleep; returns once it has played.\n"
             "        from core.handle.chimes import play_chime\n"
-            "        await play_chime(conn, \"end\")\n"
+            "        if not await play_chime(conn, \"end\"):\n"
+            "            await send_tts_message(conn, \"start\")\n"
+            "        return\n"
         )), encoding="utf-8")
-        print("receiveAudioHandle.py: end chime patched")
+        print("sendAudioHandle.py: end chime patched")
 
     path = root / "core/handle/textHandler/listenMessageHandler.py"
     text = path.read_text(encoding="utf-8")
@@ -143,14 +185,38 @@ def install_chimes(root: Path) -> None:
 
 def switch_config(root: Path, llm: str) -> None:
     path = root / "data/.config.yaml"
-    text = path.read_text(encoding="utf-8")
-    pattern = re.compile(rf"^(  {re.escape(llm)}:\n    type: )\w+", re.M)
-    if not pattern.search(text):
-        print(f"data/.config.yaml: LLM entry {llm!r} not found; set `type: hermes` on it yourself")
+    if not path.exists():
+        # v0.9.9 reads the user override from data/.config.yaml, which only
+        # exists after first setup. Nothing to flip yet; tell the user what to add.
+        print(
+            f"data/.config.yaml: not present; after you create it, set\n"
+            f"    selected_module:\n      LLM: {llm}\n"
+            f"    LLM:\n      {llm}:\n        type: hermes\n"
+            f"        base_url/model_name/api_key: <your OpenAI-compatible endpoint>"
+        )
         return
+    text = path.read_text(encoding="utf-8")
     backup(path)
-    path.write_text(pattern.sub(r"\1hermes", text, count=1), encoding="utf-8")
-    print(f"data/.config.yaml: {llm} -> type: hermes")
+
+    # 1. Point selected_module.LLM at the Hermes entry.
+    sel = re.compile(r"^(selected_module:(?:\n(?:    .*|  \w+: .*))*?\n  LLM: ).*$", re.M)
+    if sel.search(text):
+        text = sel.sub(rf"\g<1>{llm}", text, count=1)
+        print(f"data/.config.yaml: selected_module.LLM -> {llm}")
+    else:
+        print(f"data/.config.yaml: selected_module.LLM not found; set it to {llm!r} yourself")
+
+    # 2. Flip that LLM entry's type to hermes (the entry must already exist).
+    entry = re.compile(rf"^(  {re.escape(llm)}:\n(?:    .*\n)*?    type: )\w+", re.M)
+    if entry.search(text):
+        text = entry.sub(r"\1hermes", text, count=1)
+        print(f"data/.config.yaml: {llm} -> type: hermes")
+    else:
+        print(
+            f"data/.config.yaml: LLM entry {llm!r} not found; add it under `LLM:` "
+            f"with `type: hermes` and your base_url/model_name/api_key"
+        )
+    path.write_text(text, encoding="utf-8")
 
 
 def main() -> None:
